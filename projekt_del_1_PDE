@@ -1,7 +1,7 @@
 import numpy as np
-import numpy as np
-import scipy as sc
 import matplotlib.pyplot as plt
+from scipy.sparse import lil_matrix
+from scipy.sparse.linalg import spsolve
 
 
 #definiera grid
@@ -43,6 +43,7 @@ phi = np.zeros((Nx, Ny))
 
 u = np.zeros((Nx + 1, Ny))
 v = np.zeros((Nx, Ny + 1))
+u[:,0]=1
 
 #visualisera grid
 
@@ -69,26 +70,76 @@ v = np.zeros((Nx, Ny + 1))
     plt.show()
 '''
     
-def pressure_gradient(p,h):
-    return ((p[1:,:]-p[:-1,:])/h, (p[:,1:]-p[:,:-1])/h)
+def pressure_gradient(p, h1, h2):
+    px = (p[1:, :] - p[:-1, :]) / h1
+    py = (p[:, 1:] - p[:, :-1]) / h2
+    return px, py
 
-def discrete_divergence(u, v, h):
-    return((u[1:,:]-u[:-1,:])+(v[:,1:]-v[:,:-1]))/h
+def discrete_divergence(u, v, h1, h2):
+    return (
+        (u[1:, :] - u[:-1, :]) / h1
+        + (v[:, 1:] - v[:, :-1]) / h2
+    )
 
-def velocity_laplacian_u(u, h):
-    return ((u[2:,1:-1]-2*u[1:-1,1:-1]+u[:-2,1:-1])+(u[1:-1,2:]-2*u[1:-1,1:-1]+u[1:-1,:-2]))/(h**2)
+def laplacian(u, v, ug, vg, h1, h2):
 
-def velocity_laplacian_v(v, h):
-    return ((v[2:,1:-1]-2*v[1:-1,1:-1]+v[:-2,1:-1])+(v[1:-1,2:]-2*v[1:-1,1:-1]+v[1:-1,:-2]))/(h**2)
+    Lu = (
+        (u[2:, :] - 2*u[1:-1, :] + u[:-2, :])
+        +
+        (ug[1:-1, 2:] - 2*ug[1:-1, 1:-1]
+         + ug[1:-1, :-2])
+    ) / h1**2
+
+    Lv = (
+        (vg[2:, 1:-1] - 2*vg[1:-1, 1:-1]
+         + vg[:-2, 1:-1])
+        +
+        (v[:, 2:] - 2*v[:, 1:-1] + v[:, :-2])
+    ) / h2**2
+
+    return Lu, Lv
 
 
-def convection_u(u, v, h):
-    v_approx = 0.25 * (v[:-1, 1:-2] +v[1:, 1:-2] +v[:-1, 2:-1] +v[1:, 2:-1])
-    return u[1:-1, 1:-1]*(u[2:,1:-1] - u[:-2, 1:-1])/(2*h) + v_approx*(u[1:-1,2:]-u[1:-1,:-2])/(2*h)
 
-def convection_v(u, v, h):
-    u_approx = 0.25 * (u[1:-2, 1:] +u[2:-1, 1:] +u[1:-2, :-1] +u[2:-1, :-1])
-    return v[1:-1, 1:-1]*(v[1:-1,2:] - v[1:-1, :-2])/(2*h) + u_approx*(v[2:,1:-1]-v[:-2,1:-1])/(2*h)
+def convection(u, v, ug, vg, h1, h2):
+
+    # Average v at u locations
+    v_approx = 0.25 * (
+        v[:-1, :-1] +
+        v[1:, :-1] +
+        v[:-1, 1:] +
+        v[1:, 1:]
+    )
+
+    # Convection of u
+    Cu = (
+        u[1:-1, :] *
+        (u[2:, :] - u[:-2, :]) / (2*h1)
+        +
+        v_approx *
+        (ug[1:-1, 2:] - ug[1:-1, :-2]) / (2*h1)
+    )
+
+    # Average u at v locations
+    u_approx = 0.25 * (
+        u[:-1, :-1] +
+        u[1:, :-1] +
+        u[:-1, 1:] +
+        u[1:, 1:]
+    )
+
+    # Convection of v
+    Cv = (
+        u_approx *
+        (vg[2:, 1:-1] - vg[:-2, 1:-1]) / (2*h2)
+        +
+        v[:, 1:-1] *
+        (v[:, 2:] - v[:, :-2]) / (2*h2)
+    )
+
+    return Cu, Cv
+
+
 
 #verify dimensions
 
@@ -97,13 +148,288 @@ print("u:", u.shape)
 print("v:", v.shape)
 
 print("divergence:",
-      discrete_divergence(u, v, h).shape)
+      discrete_divergence(u, v, h1, h2).shape)
 
 print("pressure gradient:",
-      [x.shape for x in pressure_gradient(p, h)])
+      [x.shape for x in pressure_gradient(p, h1, h2)])
 
-print("convection u:",
-      convection_u(u, v, h).shape)
 
-print("convection v:",
-      convection_v(u, v, h).shape)
+
+
+
+#definiera boundary conditions
+
+def velocity_BC(u, v, H, U, problem, predictor=False):
+
+    N2 = u.shape[1]
+
+    # Normal velocity: bottom and top walls
+    v[:, 0] = 0.0
+    v[:, -1] = 0.0
+
+    if problem == 'cavity':
+
+        # Stationary left and right walls
+        u[0, :] = 0.0
+        u[-1, :] = 0.0
+
+    elif problem == 'channel':
+
+        # Parabolic inlet velocity
+        y = (np.arange(N2) + 0.5) * H / N2
+
+        u[0, :] = 4 * U * (y / H) * (1 - y / H)
+
+        # Approximate outlet condition
+        if predictor:
+            u[-1, :] = u[-2, :]
+
+    return u, v
+
+
+#introducera ghost points
+def ghost_values(u, v, U, problem):
+
+    N1 = v.shape[0]
+    N2 = u.shape[1]
+
+    # Ghost layers in y-direction for u
+    ug = np.zeros((N1 + 1, N2 + 2))
+    ug[:, 1:-1] = u
+
+    # Ghost layers in x-direction for v
+    vg = np.zeros((N1 + 2, N2 + 1))
+    vg[1:-1, :] = v
+
+    # Bottom wall: u = 0
+    ug[:, 0] = -u[:, 0]
+
+    # Left wall / inlet: v = 0
+    vg[0, :] = -v[0, :]
+
+    if problem == 'cavity':
+
+        # Moving top wall: u = U
+        ug[:, -1] = 2*U - u[:, -1]
+
+        # Stationary right wall: v = 0
+        vg[-1, :] = -v[-1, :]
+
+    elif problem == 'channel':
+
+        # Stationary top wall: u = 0
+        ug[:, -1] = -u[:, -1]
+
+        # Outlet: dv/dx = 0
+        vg[-1, :] = v[-1, :]
+
+    return ug, vg
+
+
+
+def prediction_step(u, v, p, h1, h2, H, U, rho, nu, dt, problem):
+
+    # Step 1: Apply boundary conditions
+    u, v = velocity_BC(u, v, H, U, problem)
+
+    # Step 2: Calculate ghost values
+    ug, vg = ghost_values(u, v, U, problem)
+
+    # Step 3: Calculate spatial operators
+    Cu, Cv = convection(u, v, ug, vg, h1, h2)
+
+    Lu, Lv = laplacian(u, v, ug, vg, h1, h2)
+
+    px, py = pressure_gradient(p, h1, h2)
+
+    # Step 4: Prediction
+    us = u.copy()
+    vs = v.copy()
+
+    us[1:-1, :] = u[1:-1, :] + dt * (
+        -Cu - px/rho + nu*Lu
+    )
+
+    vs[:, 1:-1] = v[:, 1:-1] + dt * (
+        -Cv - py/rho + nu*Lv
+    )
+
+    # Step 5: Apply boundary conditions to predicted velocities
+    us, vs = velocity_BC(
+        us, vs, H, U, problem, predictor=True
+    )
+
+    return us, vs
+
+
+rho = 1.0
+nu = 0.01
+dt = 0.001
+U = 1.0
+
+u, v = velocity_BC(u, v, H, U, "cavity")
+
+ug, vg = ghost_values(u, v, U, "cavity")
+
+
+
+assert ug.shape == (Nx + 1, Ny + 2)
+assert vg.shape == (Nx + 2, Ny + 1)
+
+
+
+def Poisson_matrix(N1, N2, h1, h2, problem):
+    N = N1 * N2
+
+    # Skapa en sparse matrix
+    A = lil_matrix((N, N))
+
+    ax = 1.0 / h1**2
+    ay = 1.0 / h2**2
+
+    for j in range(N2):
+        for i in range(N1):
+
+            # Index i, j i en 1D-vektor
+            k = i + N1 * j
+
+            # West neighbor
+            if i > 0:
+                A[k, k-1] = ax
+                A[k, k] -= ax
+
+            # East neighbor
+            if i < N1 - 1:
+                A[k, k+1] = ax
+                A[k, k] -= ax
+
+            elif problem == "channel":
+                # Dirichlet condition: phi = 0 at outlet
+                A[k, k] -= 2 * ax
+
+            # South neighbor
+            if j > 0:
+                A[k, k-N1] = ay
+                A[k, k] -= ay
+
+            # North neighbor
+            if j < N2 - 1:
+                A[k, k+N1] = ay
+                A[k, k] -= ay
+
+    # Remove the constant null space for the cavity
+    if problem == "cavity":
+        A[0, :] = 0.0
+        A[0, 0] = 1.0
+
+    # Convert to CSC format
+    return A.tocsc()
+
+
+
+
+def projection_step(us, vs, p, h1, h2, H, U, rho, nu, dt,
+                   solve_poisson, problem):
+
+    N1, N2 = p.shape
+
+    # Divergence before projection
+    div_star = discrete_divergence(us, vs, h1, h2)
+
+    # Solve Poisson equation
+    b = (rho / dt) * div_star
+
+    # Convert the 2D array to a vector
+    rhs = b.flatten(order="F")
+
+    # Pressure reference for pure Neumann conditions
+    if problem == "cavity":
+        rhs[0] = 0.0
+
+    # Solve Poisson equation
+    phi_vector = solve_poisson(rhs)
+
+    # Convert solution back to a 2D array
+    phi = phi_vector.reshape((N1, N2), order="F")
+
+    # Velocity correction
+    phix, phiy = pressure_gradient(phi, h1, h2)
+
+    un = us.copy()
+    vn = vs.copy()
+
+    un[1:-1, :] = us[1:-1, :] - (dt / rho) * phix
+    vn[:, 1:-1] = vs[:, 1:-1] - (dt / rho) * phiy
+
+    # Correct outlet normal velocity
+    if problem == "channel":
+        un[-1, :] = us[-1, :] + (2 * dt / (rho * h1)) * phi[-1, :]
+
+    # Preserve prescribed boundary velocities
+    un, vn = velocity_BC(un, vn, H, U, problem, predictor=False)
+
+    # Pressure update
+    pn = p + phi
+
+    # Divergence after projection
+    div_new = discrete_divergence(un, vn, h1, h2)
+
+    return un, vn, pn, div_star, div_new
+
+def time_step(u, v, h1, h2, nu, C=0.5):
+
+    umax = np.max(np.abs(u))
+    vmax = np.max(np.abs(v))
+
+    # Convective restriction
+    speed = umax / h1 + vmax / h2
+    dt_conv = 1 / speed if speed > 0 else np.inf
+
+    # Diffusive restriction
+    dt_diff = 1 / (
+        2 * nu * (1 / h1**2 + 1 / h2**2)
+    )
+
+    # Additional convection-diffusion restriction
+    speed2 = umax**2 + vmax**2
+    dt_cd = 2 * nu / speed2 if speed2 > 0 else np.inf
+
+    dt = C * min(dt_conv, dt_diff, dt_cd)
+
+    return dt
+
+#utför komplett tidssteg
+
+def complete_time_step(u, v, p, h1, h2, H, U, rho, nu,
+                      problem, C=0.5):
+
+    # 1. Choose time step based on stability conditions
+    dt = time_step(u, v, h1, h2, nu, C)
+
+    # 2. Predictor step: calculate intermediate velocities
+    us, vs = prediction_step(
+        u, v, p, h1, h2, H, U, rho, nu, dt, problem
+    )
+
+    # 3. Construct Poisson matrix for the selected problem
+    A = Poisson_matrix(
+        p.shape[0], p.shape[1], h1, h2, problem
+    )
+
+    # 4. Define Poisson solver
+    def solve_poisson(rhs):
+        return spsolve(A, rhs)
+
+    # 5. Projection step: correct velocities and pressure
+    un, vn, pn, div_star, div_new = projection_step(
+        us, vs, p, h1, h2, H, U, rho, nu, dt,
+        solve_poisson, problem
+    )
+
+    return un, vn, pn, dt, div_star, div_new
+
+
+un, vn, pn, dt, div_star, div_new = complete_time_step(
+    u, v, p, h1, h2, H, U, rho, nu, "cavity"
+)
+
