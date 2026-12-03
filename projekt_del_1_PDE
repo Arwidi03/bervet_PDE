@@ -1,13 +1,79 @@
 import numpy as np
+import numpy as np
 import scipy as sc
-import matplotlib as plt
+import matplotlib.pyplot as plt
 
 
+#definiera grid
+
+# Antal celler
+Nx = 10
+Ny = 10
+
+# Domänens storlek
+L = 1.0
+H = 1.0
+
+# Steglängder
+h1 = L / Nx
+h2 = H / Ny
+h=h1
+
+
+# Tryck: cellcentrum
+x_p = (np.arange(Nx) + 0.5) * h1
+y_p = (np.arange(Ny) + 0.5) * h2
+
+# u: vertikala cellkanter
+x_u = np.arange(Nx + 1) * h1
+y_u = y_p
+
+# v: horisontella cellkanter
+x_v = x_p
+y_v = np.arange(Ny + 1) * h2
+
+# Koordinatmatriser
+X_p, Y_p = np.meshgrid(x_p, y_p, indexing="ij")
+X_u, Y_u = np.meshgrid(x_u, y_u, indexing="ij")
+X_v, Y_v = np.meshgrid(x_v, y_v, indexing="ij")
+
+# Initiera variabler
+p = np.zeros((Nx, Ny))
+phi = np.zeros((Nx, Ny))
+
+u = np.zeros((Nx + 1, Ny))
+v = np.zeros((Nx, Ny + 1))
+
+#visualisera grid
+
+
+'''
+    plt.figure(figsize=(8, 8))
+
+    plt.scatter(X_p, Y_p, color="green",
+                label="Pressure p", marker="o")
+
+    plt.scatter(X_u, Y_u, color="red",
+                label="Velocity u", marker=">")
+
+    plt.scatter(X_v, Y_v, color="blue",
+                label="Velocity v", marker="^")
+
+    plt.xlabel("x")
+    plt.ylabel("y")
+    plt.title("MAC staggered grid")
+
+    plt.legend()
+    plt.axis("equal")
+    plt.grid()
+    plt.show()
+'''
+    
 def pressure_gradient(p,h):
-    return ((p[1:,:]-p[:-1,:]), (p[:,1:]-p[:,:-1]))/h
+    return ((p[1:,:]-p[:-1,:])/h, (p[:,1:]-p[:,:-1])/h)
 
-def discrete_divergence(u, h, v):
-    return((u[1:,1:-1]-u[:-1,1:-1])+(v[1:-1,1:]-v[1:-1,:-1]))/h
+def discrete_divergence(u, v, h):
+    return((u[1:,:]-u[:-1,:])+(v[:,1:]-v[:,:-1]))/h
 
 def velocity_laplacian_u(u, h):
     return ((u[2:,1:-1]-2*u[1:-1,1:-1]+u[:-2,1:-1])+(u[1:-1,2:]-2*u[1:-1,1:-1]+u[1:-1,:-2]))/(h**2)
@@ -17,7 +83,27 @@ def velocity_laplacian_v(v, h):
 
 
 def convection_u(u, v, h):
-    v_approx= (1/4)* (v[1:-1,1:] + v[2:,1:]+v[1:-1,:-1]+v[])
+    v_approx = 0.25 * (v[:-1, 1:-2] +v[1:, 1:-2] +v[:-1, 2:-1] +v[1:, 2:-1])
+    return u[1:-1, 1:-1]*(u[2:,1:-1] - u[:-2, 1:-1])/(2*h) + v_approx*(u[1:-1,2:]-u[1:-1,:-2])/(2*h)
 
 def convection_v(u, v, h):
+    u_approx = 0.25 * (u[1:-2, 1:] +u[2:-1, 1:] +u[1:-2, :-1] +u[2:-1, :-1])
+    return v[1:-1, 1:-1]*(v[1:-1,2:] - v[1:-1, :-2])/(2*h) + u_approx*(v[2:,1:-1]-v[:-2,1:-1])/(2*h)
 
+#verify dimensions
+
+print("p:", p.shape)
+print("u:", u.shape)
+print("v:", v.shape)
+
+print("divergence:",
+      discrete_divergence(u, v, h).shape)
+
+print("pressure gradient:",
+      [x.shape for x in pressure_gradient(p, h)])
+
+print("convection u:",
+      convection_u(u, v, h).shape)
+
+print("convection v:",
+      convection_v(u, v, h).shape)
