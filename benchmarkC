@@ -5,92 +5,6 @@ from scipy.sparse.linalg import spsolve
 
 pout = 0.0
 
-#definiera grid
-
-# Domänens storlek
-L = 6.0
-H = 1.0
-
-Ls = 1.0
-Hs = 0.5
-Hin = H - Hs
-
-h1 = 0.05
-h2 = 0.05
-
-Nx = int(round(L / h1))
-Ny = int(round(H / h2))
-
-assert np.isclose(Ls / h1, round(Ls / h1))
-assert np.isclose(Hs / h2, round(Hs / h2))
-
-x_p = (np.arange(Nx) + 0.5) * h1
-y_p = (np.arange(Ny) + 0.5) * h2
-
-X_p, Y_p = np.meshgrid(x_p, y_p, indexing="ij")
-
-# True = fluid, False = solid
-fluid = ~((X_p < Ls) & (Y_p < Hs))
-
-def make_velocity_masks(fluid):
-    Nx, Ny = fluid.shape
-
-    u_active = np.zeros((Nx + 1, Ny), dtype=bool)
-    v_active = np.zeros((Nx, Ny + 1), dtype=bool)
-
-    # u: inre ytor mellan två vätskeceller
-    u_active[1:Nx, :] = fluid[:-1, :] & fluid[1:, :]
-
-    # v: inre ytor mellan två vätskeceller
-    v_active[:, 1:Ny] = fluid[:, :-1] & fluid[:, 1:]
-
-    return u_active, v_active
-
-#definiera index för steget
-Is = int(round(Ls / h1))  # 20
-Js = int(round(Hs / h2))  # 10
-
-#Konstanter
-nu=0.01
-U=1
-Re=(U*L)/nu
-rho=1.0
-U_max=1
-
-
-
-# Tryck: cellcentrum
-x_p = (np.arange(Nx) + 0.5) * h1
-y_p = (np.arange(Ny) + 0.5) * h2
-
-# u: vertikala cellkanter
-x_u = np.arange(Nx + 1) * h1
-y_u = y_p
-
-# v: horisontella cellkanter
-x_v = x_p
-y_v = np.arange(Ny + 1) * h2
-
-# Koordinatmatriser
-X_p, Y_p = np.meshgrid(x_p, y_p, indexing="ij")
-X_u, Y_u = np.meshgrid(x_u, y_u, indexing="ij")
-X_v, Y_v = np.meshgrid(x_v, y_v, indexing="ij")
-
-# Initiera variabler
-p = np.zeros((Nx, Ny))
-phi = np.zeros((Nx, Ny))
-
-u = np.zeros((Nx + 1, Ny))
-v = np.zeros((Nx, Ny + 1))
-
-#skapa indexmatris för vätskan
-cell_id = -np.ones((Nx, Ny), dtype=int)
-
-cell_id[fluid] = np.arange(np.sum(fluid))
-
-Nfluid = np.sum(fluid)
-
-
     
 def pressure_gradient(p, h1, h2):
     px = (p[1:, :] - p[:-1, :]) / h1
@@ -102,6 +16,17 @@ def discrete_divergence(u, v, h1, h2):
         (u[1:, :] - u[:-1, :]) / h1
         + (v[:, 1:] - v[:, :-1]) / h2
     )
+
+def make_velocity_masks(fluid):
+    Nx, Ny = fluid.shape
+
+    u_active = np.zeros((Nx + 1, Ny), dtype=bool)
+    v_active = np.zeros((Nx, Ny + 1), dtype=bool)
+
+    u_active[1:Nx, :] = fluid[:-1, :] & fluid[1:, :]
+    v_active[:, 1:Ny] = fluid[:, :-1] & fluid[:, 1:]
+
+    return u_active, v_active
 
 def laplacian(u, v, ug, vg, fluid, h1, h2):
 
@@ -482,7 +407,7 @@ def time_step(u, v, h1, h2, nu, C=0.5):
 
 def complete_time_step(u, v, p, h1, h2, H, Hs, U,
                        rho, nu, fluid, cell_id, Is, Js,
-                       solve_poisson, C=0.5):
+                       solve_poisson, A, C=0.5):
 
     dt = time_step(u, v, h1, h2, nu, C)
 
@@ -500,16 +425,19 @@ def complete_time_step(u, v, p, h1, h2, H, Hs, U,
 
     return un, vn, pn, dt, div_star, div_new, max_residual
 
+def run_simulation(L, nu, h=0.05, max_steps=10000,
+                   tolerance=1e-6):
 
-max_steps = 10000
-tolerance = 1e-6
-results = {}
-grid_sizes = [10, 20, 40]
+    # Geometri
+    H = 1.0
+    Ls = 1.0
+    Hs = 0.5
+    U = 1.0
+    rho = 1.0
 
-for N in grid_sizes:
-
-    Nx = int(N*L)
-    Ny = int(N*H)
+    # Grid
+    Nx = int(round(L / h))
+    Ny = int(round(H / h))
 
     h1 = L / Nx
     h2 = H / Ny
@@ -517,143 +445,253 @@ for N in grid_sizes:
     Is = int(round(Ls / h1))
     Js = int(round(Hs / h2))
 
-    x_p = (np.arange(Nx) + 0.5) * h1
-    y_p = (np.arange(Ny) + 0.5) * h2
+    assert np.isclose(Ls / h1, Is)
+    assert np.isclose(Hs / h2, Js)
 
-    X_p, Y_p = np.meshgrid(x_p, y_p, indexing="ij")
+    x = (np.arange(Nx) + 0.5) * h1
+    y = (np.arange(Ny) + 0.5) * h2
 
-    fluid = ~((X_p < Ls) & (Y_p < Hs))
+    X, Y = np.meshgrid(x, y, indexing="ij")
 
+    # Fluid mask
+    fluid = ~((X < Ls) & (Y < Hs))
+
+    # Index endast för vätskeceller
     cell_id = -np.ones((Nx, Ny), dtype=int)
     cell_id[fluid] = np.arange(np.sum(fluid))
 
-    Nfluid = np.sum(fluid)
-
+    # Pressure matrix
     A, cell_id = Poisson_matrix_step(fluid, h1, h2)
 
     def solve_poisson(rhs):
         return spsolve(A, rhs)
 
+    # Initiera variabler
     p = np.zeros((Nx, Ny))
     u = np.zeros((Nx + 1, Ny))
     v = np.zeros((Nx, Ny + 1))
 
-    # Run simulation until steady state
+    converged = False
+
+    div_new = np.zeros((Nx, Ny))
+    residual = np.inf
+
+    # Tidsintegration
     for step in range(max_steps):
 
         u_old = u.copy()
         v_old = v.copy()
 
-        u, v, p, dt, div_star, div_new, residual = complete_time_step(u, v, p, h1, h2, H, Hs, U, rho, nu, fluid, cell_id, Is, Js, solve_poisson)
+        u, v, p, dt, div_star, div_new, residual = complete_time_step(
+            u, v, p, h1, h2, H, Hs, U,
+            rho, nu, fluid, cell_id, Is, Js,
+            solve_poisson, A
+        )
 
         change = max(
             np.max(np.abs(u - u_old)),
-            np.max(np.abs(v - v_old)))
+            np.max(np.abs(v - v_old))
+        )
 
         if change < tolerance:
-            print(f"N={N}: converged at step {step}")
+            converged = True
+            print(f"Converged after {step} steps.")
             break
-    else:
-        print(f"N={N}: Maximum number of steps reached.")
+
+    if not converged:
+        print("Maximum number of steps reached.")
 
     print(
-    f"Steg {step}: "
-    f"max div före = {np.max(np.abs(div_star[fluid])):.3e}, "
-    f"max div efter = {np.max(np.abs(div_new[fluid])):.3e}, "
-    f"residual = {residual:.3e}")
+    f"Final maximum divergence: "
+    f"{np.max(np.abs(div_new[fluid])):.6e}"
+)
 
-    # Interpolate velocities to cell centers
+    print(f"Final Poisson residual: {residual:.6e}")
+
+    # Interpolera till cellcentrum
     uc = 0.5 * (u[:-1, :] + u[1:, :])
     vc = 0.5 * (v[:, :-1] + v[:, 1:])
 
-
-    # Centerline coordinates
-    x = (np.arange(Nx) + 0.5) * h1
-    y = (np.arange(Ny) + 0.5) * h2
-
-
-
-    # Flöde vid inlopp och utlopp
-    Q_in = np.sum(u[0, Js:]) * h2
-    Q_out = np.sum(u[-1, :]) * h2
-
-    # Skriv ut flöden
-    print(f"N={N}: Q_in = {Q_in:.6f}")
-    print(f"N={N}: Q_out = {Q_out:.6f}")
-    print(f"N={N}: Skillnad i flöde = {abs(Q_in-Q_out):.6e}")
-
-    # Centerline velocity profiles
-    u_center = uc[Nx//2, :]
-    v_center = vc[:, Ny//2]
-
-    # Maximum absolute discrete divergence
-    div = discrete_divergence(u, v, h1, h2)
-    max_div = np.max(np.abs(div[fluid]))
-
-    print(f"N={N}: Maximum absolute divergence = {max_div:.6e}")
-
-    # Save results for comparison
-    results[N] = {
-    "x": x.copy(),
-    "y": y.copy(),
-    "u_center": u_center.copy(),
-    "v_center": v_center.copy(),
-    "uc": uc.copy(),
-    "vc": vc.copy(),
-    "max_div": max_div,
-    "Q_in": Q_in,
-    "Q_out": Q_out}
-
-    # Cell-center coordinates
-    x = (np.arange(Nx) + 0.5) * h1
-    y = (np.arange(Ny) + 0.5) * h2
-    X, Y = np.meshgrid(x, y, indexing='ij')
-
-    # Interpolate velocities to cell centers
-    uc = 0.5 * (u[:-1, :] + u[1:, :])
-    vc = 0.5 * (v[:, :-1] + v[:, 1:])
-
-    # Velocity magnitude
     speed = np.sqrt(uc**2 + vc**2)
 
-    # Figure 1: Streamlines
-    plt.figure(figsize=(7, 6))
+    # Returnera resultaten
+    return {
+        "L": L,
+        "nu": nu,
+        "Re": U * (H-Hs) / nu,
+        "h1": h1,
+        "h2": h2,
+        "x": x,
+        "y": y,
+        "X": X,
+        "Y": Y,
+        "fluid": fluid,
+        "u": u,
+        "v": v,
+        "uc": uc,
+        "vc": vc,
+        "speed": speed,
+        "p": p,
+        "Q_in": np.sum(u[0, Js:]) * h2,
+        "Q_out": np.sum(u[-1, :]) * h2,
+        "max_div": np.max(
+            np.abs(discrete_divergence(u, v, h1, h2)[fluid])
+        ),
+        "converged": converged
+    }
 
-    plt.streamplot(
-        X.T, Y.T,
-        uc.T, vc.T,
-        density=1.5
+results_Re = {}
+
+nu_values = [0.01, 0.005]
+
+
+for nu_value in nu_values:
+
+    Re = 0.5 / nu_value
+
+    result = run_simulation(
+        L=6.0,
+        nu=nu_value,
+        h=0.05
     )
 
-    plt.xlabel("x")
-    plt.ylabel("y")
-    plt.title(f"Streamlines, N = {N}")
-    plt.axis("equal")
-    plt.show()
+    results_Re[Re] = result
 
-    # Figure 2: Velocity magnitude and arrows
-    plt.figure(figsize=(7, 6))
+
+def plot_recirculation(result, Re):
+
+    X = result["X"]
+    Y = result["Y"]
+
+    uc = result["uc"]
+    fluid = result["fluid"]
+
+    # Negativ horisontell hastighet
+    recirculation = (uc < 0) & fluid
+
+    plt.figure(figsize=(10, 4))
+
+    # Rita hastighetsfältets horisontella komponent
+    u_plot = np.ma.masked_where(~fluid.T, uc.T)
 
     plt.contourf(
-        X.T, Y.T,
-        speed.T,
+        X.T,
+        Y.T,
+        u_plot,
         levels=30,
-        cmap="viridis"
+        cmap="coolwarm"
     )
 
-    plt.colorbar(label="Velocity magnitude")
+    plt.colorbar(label="Horizontal velocity u")
 
-    plt.quiver(
-        X.T, Y.T,
-        uc.T, vc.T
+    # Nollhastighetslinjen
+    plt.contour(
+        X.T,
+        Y.T,
+        np.ma.masked_where(~fluid.T, uc.T),
+        levels=[0],
+        colors="black",
+        linewidths=1.5
     )
 
     plt.xlabel("x")
     plt.ylabel("y")
-    plt.title(f"Velocity magnitude and velocity vectors, N = {N}")
-    plt.axis("equal")
+    plt.title(f"Recirculation region, Re = {Re}")
+
+    plt.xlim(0, result["L"])
+    plt.ylim(0, 1)
+
     plt.show()
 
+    print(
+        f"Number of cells with negative u: "
+        f"{np.sum(recirculation)}"
+    )
 
 
+def calculate_reattachment(result):
+
+    uc = result["uc"]
+    x = result["x"]
+    Is = int(round(1.0 / result["h1"]))
+
+    # Hastigheten närmast den nedre väggen,
+    # efter steget
+    u_wall = uc[Is:, 0]
+    x_wall = x[Is:]
+
+    # Hitta första övergången från negativ till positiv hastighet
+    crossings = np.where(
+        (u_wall[:-1] < 0) & (u_wall[1:] >= 0)
+    )[0]
+
+    if len(crossings) == 0:
+        print("Ingen återfästningspunkt hittades.")
+        return None
+
+    k = crossings[0]
+
+    # Linjär interpolation
+    x1 = x_wall[k]
+    x2 = x_wall[k + 1]
+    u1 = u_wall[k]
+    u2 = u_wall[k + 1]
+
+    x_r = x1 - u1 * (x2 - x1) / (u2 - u1)
+
+    # Avstånd från stegets början
+    reattachment_length = x_r - 1.0
+
+    print(f"Återfästningspunkt: x = {x_r:.4f}")
+    print(f"Återfästningslängd: {reattachment_length:.4f}")
+
+    return reattachment_length
+
+
+for Re, result in results_Re.items():
+    plot_recirculation(result, Re)
+
+for Re, result in results_Re.items():
+
+    print(f"\nResultat för Re = {Re}")
+
+    calculate_reattachment(result)
+
+def mass_conservation_analysis(result):
+
+    Q_in = result["Q_in"]
+    Q_out = result["Q_out"]
+
+    if abs(Q_in) < 1e-12:
+        print("Inlet flow is too small.")
+        return
+
+    error = abs(Q_in - Q_out) / abs(Q_in) * 100
+
+    print(f"Inlet flow: {Q_in:.6f}")
+    print(f"Outlet flow: {Q_out:.6f}")
+    print(f"Relative mass error: {error:.6f} %")
+    print(f"Maximum divergence: {result['max_div']:.6e}")
+    print(f"Converged: {result['converged']}")
+
+
+for Re, result in results_Re.items():
+
+    print(f"\nMass conservation for Re = {Re}")
+    mass_conservation_analysis(result)
+
+domain_lengths = [5.0, 6.0, 8.0]
+
+for L_value in domain_lengths:
+
+    print(f"\nSimulation with L = {L_value}")
+
+    result = run_simulation(
+        L=L_value,
+        nu=0.01,
+        h=0.05
+    )
+
+    calculate_reattachment(result)
+    mass_conservation_analysis(result)
 
