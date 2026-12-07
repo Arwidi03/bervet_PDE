@@ -1,0 +1,659 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.sparse import lil_matrix
+from scipy.sparse.linalg import spsolve
+
+pout = 0.0
+
+#definiera grid
+
+# Domänens storlek
+L = 6.0
+H = 1.0
+
+Ls = 1.0
+Hs = 0.5
+Hin = H - Hs
+
+h1 = 0.05
+h2 = 0.05
+
+Nx = int(round(L / h1))
+Ny = int(round(H / h2))
+
+assert np.isclose(Ls / h1, round(Ls / h1))
+assert np.isclose(Hs / h2, round(Hs / h2))
+
+x_p = (np.arange(Nx) + 0.5) * h1
+y_p = (np.arange(Ny) + 0.5) * h2
+
+X_p, Y_p = np.meshgrid(x_p, y_p, indexing="ij")
+
+# True = fluid, False = solid
+fluid = ~((X_p < Ls) & (Y_p < Hs))
+
+def make_velocity_masks(fluid):
+    Nx, Ny = fluid.shape
+
+    u_active = np.zeros((Nx + 1, Ny), dtype=bool)
+    v_active = np.zeros((Nx, Ny + 1), dtype=bool)
+
+    # u: inre ytor mellan två vätskeceller
+    u_active[1:Nx, :] = fluid[:-1, :] & fluid[1:, :]
+
+    # v: inre ytor mellan två vätskeceller
+    v_active[:, 1:Ny] = fluid[:, :-1] & fluid[:, 1:]
+
+    return u_active, v_active
+
+#definiera index för steget
+Is = int(round(Ls / h1))  # 20
+Js = int(round(Hs / h2))  # 10
+
+#Konstanter
+nu=0.01
+U=1
+Re=(U*L)/nu
+rho=1.0
+U_max=1
+
+
+
+# Tryck: cellcentrum
+x_p = (np.arange(Nx) + 0.5) * h1
+y_p = (np.arange(Ny) + 0.5) * h2
+
+# u: vertikala cellkanter
+x_u = np.arange(Nx + 1) * h1
+y_u = y_p
+
+# v: horisontella cellkanter
+x_v = x_p
+y_v = np.arange(Ny + 1) * h2
+
+# Koordinatmatriser
+X_p, Y_p = np.meshgrid(x_p, y_p, indexing="ij")
+X_u, Y_u = np.meshgrid(x_u, y_u, indexing="ij")
+X_v, Y_v = np.meshgrid(x_v, y_v, indexing="ij")
+
+# Initiera variabler
+p = np.zeros((Nx, Ny))
+phi = np.zeros((Nx, Ny))
+
+u = np.zeros((Nx + 1, Ny))
+v = np.zeros((Nx, Ny + 1))
+
+#skapa indexmatris för vätskan
+cell_id = -np.ones((Nx, Ny), dtype=int)
+
+cell_id[fluid] = np.arange(np.sum(fluid))
+
+Nfluid = np.sum(fluid)
+
+
+    
+def pressure_gradient(p, h1, h2):
+    px = (p[1:, :] - p[:-1, :]) / h1
+    py = (p[:, 1:] - p[:, :-1]) / h2
+    return px, py
+
+def discrete_divergence(u, v, h1, h2):
+    return (
+        (u[1:, :] - u[:-1, :]) / h1
+        + (v[:, 1:] - v[:, :-1]) / h2
+    )
+
+def laplacian(u, v, ug, vg, fluid, h1, h2):
+
+    Nx, Ny = fluid.shape
+
+    lap_u = np.zeros_like(u)
+    lap_v = np.zeros_like(v)
+
+    u_active, v_active = make_velocity_masks(fluid)
+
+    lap_u[1:Nx, :] = (
+        (u[2:Nx+1, :] - 2*u[1:Nx, :] + u[0:Nx-1, :]) / h1**2
+        +
+        (ug[1:Nx, 2:] - 2*ug[1:Nx, 1:-1]
+         + ug[1:Nx, :-2]) / h2**2
+    )
+
+    lap_v[:, 1:Ny] = (
+        (vg[2:, 1:Ny] - 2*vg[1:-1, 1:Ny]
+         + vg[:-2, 1:Ny]) / h1**2
+        +
+        (v[:, 2:Ny+1] - 2*v[:, 1:Ny] + v[:, 0:Ny-1]) / h2**2
+    )
+
+    lap_u[~u_active] = 0.0
+    lap_v[~v_active] = 0.0
+
+    return lap_u[1:-1, :], lap_v[:, 1:-1]
+
+
+
+def convection(u, v, ug, vg, h1, h2, fluid):
+
+    Nx, Ny = fluid.shape
+
+    u_active, v_active = make_velocity_masks(fluid)
+
+    # Medelvärde av v på u-ytor
+    v_approx = 0.25 * (
+        v[:-1, :-1] +
+        v[1:, :-1] +
+        v[:-1, 1:] +
+        v[1:, 1:]
+    )
+
+    # Konvektion av u
+    Cu = (
+        u[1:-1, :] *
+        (u[2:, :] - u[:-2, :]) / (2*h1)
+        +
+        v_approx *
+        (ug[1:-1, 2:] - ug[1:-1, :-2]) / (2*h2)
+    )
+
+    # Medelvärde av u på v-ytor
+    u_approx = 0.25 * (
+        u[:-1, :-1] +
+        u[1:, :-1] +
+        u[:-1, 1:] +
+        u[1:, 1:]
+    )
+
+    # Konvektion av v
+    Cv = (
+        u_approx *
+        (vg[2:, 1:-1] - vg[:-2, 1:-1]) / (2*h1)
+        +
+        v[:, 1:-1] *
+        (v[:, 2:] - v[:, :-2]) / (2*h2)
+    )
+
+    # Nollställ konvektion där ytan inte ligger mellan
+    # två vätskeceller.
+    Cu *= u_active[1:-1, :]
+    Cv *= v_active[:, 1:-1]
+
+    return Cu, Cv
+
+
+
+def step_velocity_BC(u, v, H, Hs, U, Is, Js):
+
+    # Inlet: parabolic profile above the step
+    y = (np.arange(v.shape[1] - 1) + 0.5) * H / (v.shape[1] - 1)
+
+    u[0, :] = 0.0
+    u[0, Js:] = (
+        4 * U * ((y[Js:] - Hs) / (H - Hs))
+        * (1 - (y[Js:] - Hs) / (H - Hs))
+    )
+
+    # Top and bottom walls: normal velocity
+    v[:, 0] = 0.0
+    v[:, -1] = 0.0
+
+    # Solid cells below the step
+    u[:Is+1, :Js] = 0.0
+    v[:Is, :Js+1] = 0.0
+
+    # Vertical step face: u = 0
+    u[Is, :Js] = 0.0
+
+    # Horizontal step face: v = 0
+    v[:Is, Js] = 0.0
+
+    return u, v
+
+
+
+#definiera boundary conditions
+
+def velocity_BC(u, v, H, U, problem, predictor=False,
+                Hs=None, Is=None, Js=None):
+
+    if problem == "step":
+
+        u, v = step_velocity_BC(u, v, H, Hs, U, Is, Js)
+
+        if predictor:
+            u[-1, :] = u[-2, :]
+
+        return u, v
+
+    N2 = u.shape[1]
+
+    v[:, 0] = 0.0
+    v[:, -1] = 0.0
+
+    if problem == "cavity":
+
+        u[0, :] = 0.0
+        u[-1, :] = 0.0
+
+    elif problem == "channel":
+
+        y = (np.arange(N2) + 0.5) * H / N2
+        u[0, :] = 4 * U * (y / H) * (1 - y / H)
+
+        if predictor:
+            u[-1, :] = u[-2, :]
+
+    return u, v
+
+
+#introducera ghost points
+def ghost_values(u, v, U, problem, Is=None, Js=None):
+
+    Nx = v.shape[0]
+    Ny = u.shape[1]
+
+    ug = np.zeros((Nx + 1, Ny + 2))
+    vg = np.zeros((Nx + 2, Ny + 1))
+
+    ug[:, 1:-1] = u
+    vg[1:-1, :] = v
+
+    # Bottom wall
+    ug[:, 0] = -u[:, 0]
+
+    # Inlet
+    vg[0, :] = -v[0, :]
+
+    if problem == "cavity":
+
+        ug[1:-1, -1] = 2*U - u[1:-1, -1]
+        vg[-1, :] = -v[-1, :]
+
+    elif problem == "channel":
+
+        ug[:, -1] = -u[:, -1]
+        vg[-1, :] = v[-1, :]
+
+    elif problem == "step":
+
+        # Kontrollera att index finns
+        if Is is None or Js is None:
+            raise ValueError("Is och Js måste anges.")
+
+        # Horisontell stegyta
+        ug[:Is, Js] = -u[:Is, Js]
+
+        # Vertikal stegyta
+        vg[Is, :Js] = -v[Is, :Js]
+
+        # Övre vägg
+        ug[:, -1] = -u[:, -1]
+
+        # Utlopp
+        vg[-1, :] = v[-1, :]
+
+    return ug, vg
+
+
+
+def prediction_step(u, v, p, h1, h2, H, U, rho, nu, dt,
+                    problem, fluid, Hs=None, Is=None, Js=None):
+
+    u, v = velocity_BC(
+        u, v, H, U, problem,
+        Hs=Hs, Is=Is, Js=Js
+    )
+
+    ug, vg = ghost_values(u, v, U, problem, Is, Js)
+
+    Cu, Cv = convection(u, v, ug, vg, h1, h2, fluid)
+    Lu, Lv = laplacian(u, v, ug, vg, fluid, h1, h2)
+    px, py = pressure_gradient(p, h1, h2)
+
+    us = u.copy()
+    vs = v.copy()
+
+    us[1:-1, :] = u[1:-1, :] + dt * (
+        -Cu - px/rho + nu*Lu
+    )
+
+    vs[:, 1:-1] = v[:, 1:-1] + dt * (
+        -Cv - py/rho + nu*Lv
+    )
+
+    us, vs = velocity_BC(
+        us, vs, H, U, problem,
+        predictor=True, Hs=Hs, Is=Is, Js=Js
+    )
+
+    return us, vs
+
+
+def Poisson_matrix_step(fluid, h1, h2):
+
+    Nx, Ny = fluid.shape
+    Nfluid = np.sum(fluid)
+
+    cell_id = -np.ones((Nx, Ny), dtype=int)
+    cell_id[fluid] = np.arange(Nfluid)
+
+    A = lil_matrix((Nfluid, Nfluid))
+
+    ax = 1.0 / h1**2
+    ay = 1.0 / h2**2
+
+    for i in range(Nx):
+        for j in range(Ny):
+
+            if not fluid[i, j]:
+                continue
+
+            k = cell_id[i, j]
+
+            # West
+            if i > 0 and fluid[i-1, j]:
+                m = cell_id[i-1, j]
+                A[k, m] += ax
+                A[k, k] -= ax
+
+            # East
+            if i < Nx-1 and fluid[i+1, j]:
+                m = cell_id[i+1, j]
+                A[k, m] += ax
+                A[k, k] -= ax
+
+            elif i == Nx-1:
+                # Dirichlet pressure-correction at outlet
+                A[k, k] -= 2*ax
+
+            # South
+            if j > 0 and fluid[i, j-1]:
+                m = cell_id[i, j-1]
+                A[k, m] += ay
+                A[k, k] -= ay
+
+            # North
+            if j < Ny-1 and fluid[i, j+1]:
+                m = cell_id[i, j+1]
+                A[k, m] += ay
+                A[k, k] -= ay
+
+    return A.tocsc(), cell_id
+
+
+
+
+def projection_step(us, vs, p, h1, h2, H, Hs, U,
+                    rho, dt, solve_poisson, fluid, cell_id,
+                    Is, Js):
+
+    Nx, Ny = p.shape
+
+    div_star = discrete_divergence(us, vs, h1, h2)
+
+    rhs = (rho / dt) * div_star[fluid]
+
+    ax = 1.0 / h1**2
+
+    phi_out = pout - p[-1, :]
+
+    # Dirichlet-villkor vid utloppet
+    for j in range(Ny):
+        if fluid[-1, j]:
+            k = cell_id[-1, j]
+            rhs[k] -= 2 * ax * phi_out[j]
+
+    phi_vector = solve_poisson(rhs)
+
+    # Expandera tryckkorrektionen till hela rutnätet
+    phi = np.zeros((Nx, Ny))
+    phi[fluid] = phi_vector
+
+    un = us.copy()
+    vn = vs.copy()
+
+    # Korrigera u endast mellan två vätskeceller
+    for i in range(1, Nx):
+        for j in range(Ny):
+
+            if fluid[i-1, j] and fluid[i, j]:
+
+                un[i, j] = us[i, j] - (
+                    dt / (rho*h1)
+                ) * (phi[i, j] - phi[i-1, j])
+
+            else:
+                un[i, j] = 0.0
+
+    # Korrigera v endast mellan två vätskeceller
+    for i in range(Nx):
+        for j in range(1, Ny):
+
+            if fluid[i, j-1] and fluid[i, j]:
+
+                vn[i, j] = vs[i, j] - (
+                    dt / (rho*h2)
+                ) * (phi[i, j] - phi[i, j-1])
+
+            else:
+                vn[i, j] = 0.0
+
+    # Korrigera normalhastigheten vid utloppet
+    for j in range(Ny):
+
+        un[-1, j] = us[-1, j] - (2 * dt / (rho*h1)) * (phi_out[j] - phi[-1, j])
+
+    # Bevara randvillkor
+    un, vn = velocity_BC(
+        un, vn, H, U, "step",
+        predictor=False, Hs=Hs, Is=Is, Js=Js
+    )
+
+    pn = p.copy()
+    pn[fluid] += phi[fluid]
+
+    div_new = discrete_divergence(un, vn, h1, h2)
+
+    return un, vn, pn, div_star, div_new, phi_vector, rhs
+
+def time_step(u, v, h1, h2, nu, C=0.5):
+
+    umax = np.max(np.abs(u))
+    vmax = np.max(np.abs(v))
+
+    # Convective restriction
+    speed = umax / h1 + vmax / h2
+    dt_conv = 1 / speed if speed > 0 else np.inf
+
+    # Diffusive restriction
+    dt_diff = 1 / (
+        2 * nu * (1 / h1**2 + 1 / h2**2)
+    )
+
+    # Additional convection-diffusion restriction
+    speed2 = umax**2 + vmax**2
+    dt_cd = 2 * nu / speed2 if speed2 > 0 else np.inf
+
+    dt = C * min(dt_conv, dt_diff, dt_cd)
+
+    return dt
+
+#utför komplett tidssteg
+
+def complete_time_step(u, v, p, h1, h2, H, Hs, U,
+                       rho, nu, fluid, cell_id, Is, Js,
+                       solve_poisson, C=0.5):
+
+    dt = time_step(u, v, h1, h2, nu, C)
+
+    us, vs = prediction_step(
+    u, v, p, h1, h2, H, U, rho, nu, dt,
+    "step", fluid, Hs, Is, Js)
+
+    un, vn, pn, div_star, div_new, phi_vector, rhs = projection_step(
+        us, vs, p, h1, h2, H, Hs, U,
+        rho, dt, solve_poisson, fluid, cell_id, Is, Js
+    )
+
+    residual = A @ phi_vector - rhs
+    max_residual = np.max(np.abs(residual))
+
+    return un, vn, pn, dt, div_star, div_new, max_residual
+
+
+max_steps = 10000
+tolerance = 1e-6
+results = {}
+grid_sizes = [10, 20, 40]
+
+for N in grid_sizes:
+
+    Nx = int(N*L)
+    Ny = int(N*H)
+
+    h1 = L / Nx
+    h2 = H / Ny
+
+    Is = int(round(Ls / h1))
+    Js = int(round(Hs / h2))
+
+    x_p = (np.arange(Nx) + 0.5) * h1
+    y_p = (np.arange(Ny) + 0.5) * h2
+
+    X_p, Y_p = np.meshgrid(x_p, y_p, indexing="ij")
+
+    fluid = ~((X_p < Ls) & (Y_p < Hs))
+
+    cell_id = -np.ones((Nx, Ny), dtype=int)
+    cell_id[fluid] = np.arange(np.sum(fluid))
+
+    Nfluid = np.sum(fluid)
+
+    A, cell_id = Poisson_matrix_step(fluid, h1, h2)
+
+    def solve_poisson(rhs):
+        return spsolve(A, rhs)
+
+    p = np.zeros((Nx, Ny))
+    u = np.zeros((Nx + 1, Ny))
+    v = np.zeros((Nx, Ny + 1))
+
+    # Run simulation until steady state
+    for step in range(max_steps):
+
+        u_old = u.copy()
+        v_old = v.copy()
+
+        u, v, p, dt, div_star, div_new, residual = complete_time_step(u, v, p, h1, h2, H, Hs, U, rho, nu, fluid, cell_id, Is, Js, solve_poisson)
+
+        change = max(
+            np.max(np.abs(u - u_old)),
+            np.max(np.abs(v - v_old)))
+
+        if change < tolerance:
+            print(f"N={N}: converged at step {step}")
+            break
+    else:
+        print(f"N={N}: Maximum number of steps reached.")
+
+    print(
+    f"Steg {step}: "
+    f"max div före = {np.max(np.abs(div_star[fluid])):.3e}, "
+    f"max div efter = {np.max(np.abs(div_new[fluid])):.3e}, "
+    f"residual = {residual:.3e}")
+
+    # Interpolate velocities to cell centers
+    uc = 0.5 * (u[:-1, :] + u[1:, :])
+    vc = 0.5 * (v[:, :-1] + v[:, 1:])
+
+
+    # Centerline coordinates
+    x = (np.arange(Nx) + 0.5) * h1
+    y = (np.arange(Ny) + 0.5) * h2
+
+
+
+    # Flöde vid inlopp och utlopp
+    Q_in = np.sum(u[0, Js:]) * h2
+    Q_out = np.sum(u[-1, :]) * h2
+
+    # Skriv ut flöden
+    print(f"N={N}: Q_in = {Q_in:.6f}")
+    print(f"N={N}: Q_out = {Q_out:.6f}")
+    print(f"N={N}: Skillnad i flöde = {abs(Q_in-Q_out):.6e}")
+
+    # Centerline velocity profiles
+    u_center = uc[Nx//2, :]
+    v_center = vc[:, Ny//2]
+
+    # Maximum absolute discrete divergence
+    div = discrete_divergence(u, v, h1, h2)
+    max_div = np.max(np.abs(div[fluid]))
+
+    print(f"N={N}: Maximum absolute divergence = {max_div:.6e}")
+
+    # Save results for comparison
+    results[N] = {
+    "x": x.copy(),
+    "y": y.copy(),
+    "u_center": u_center.copy(),
+    "v_center": v_center.copy(),
+    "uc": uc.copy(),
+    "vc": vc.copy(),
+    "max_div": max_div,
+    "Q_in": Q_in,
+    "Q_out": Q_out}
+
+    # Cell-center coordinates
+    x = (np.arange(Nx) + 0.5) * h1
+    y = (np.arange(Ny) + 0.5) * h2
+    X, Y = np.meshgrid(x, y, indexing='ij')
+
+    # Interpolate velocities to cell centers
+    uc = 0.5 * (u[:-1, :] + u[1:, :])
+    vc = 0.5 * (v[:, :-1] + v[:, 1:])
+
+    # Velocity magnitude
+    speed = np.sqrt(uc**2 + vc**2)
+
+    # Figure 1: Streamlines
+    plt.figure(figsize=(7, 6))
+
+    plt.streamplot(
+        X.T, Y.T,
+        uc.T, vc.T,
+        density=1.5
+    )
+
+    plt.xlabel("x")
+    plt.ylabel("y")
+    plt.title(f"Streamlines, N = {N}")
+    plt.axis("equal")
+    plt.show()
+
+    # Figure 2: Velocity magnitude and arrows
+    plt.figure(figsize=(7, 6))
+
+    plt.contourf(
+        X.T, Y.T,
+        speed.T,
+        levels=30,
+        cmap="viridis"
+    )
+
+    plt.colorbar(label="Velocity magnitude")
+
+    plt.quiver(
+        X.T, Y.T,
+        uc.T, vc.T
+    )
+
+    plt.xlabel("x")
+    plt.ylabel("y")
+    plt.title(f"Velocity magnitude and velocity vectors, N = {N}")
+    plt.axis("equal")
+    plt.show()
+
+
+
+
