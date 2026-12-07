@@ -6,18 +6,26 @@ from scipy.sparse.linalg import spsolve
 
 #definiera grid
 
-# Antal celler
-Nx = 10
-Ny = 10
-
 # Domänens storlek
-L = 1.0
+L = 4.0
 H = 1.0
+
+# Antal celler
+Nx = int(10*L)
+Ny = int(10*H)
 
 # Steglängder
 h1 = L / Nx
 h2 = H / Ny
 h=h1
+
+#Konstanter
+nu=0.01
+U=1
+Re=(U*L)/nu
+rho=1.0
+U_max=1
+
 
 
 # Tryck: cellcentrum
@@ -43,7 +51,7 @@ phi = np.zeros((Nx, Ny))
 
 u = np.zeros((Nx + 1, Ny))
 v = np.zeros((Nx, Ny + 1))
-u[:,0]=1
+
 
 #visualisera grid
 
@@ -84,18 +92,16 @@ def discrete_divergence(u, v, h1, h2):
 def laplacian(u, v, ug, vg, h1, h2):
 
     Lu = (
-        (u[2:, :] - 2*u[1:-1, :] + u[:-2, :])
-        +
-        (ug[1:-1, 2:] - 2*ug[1:-1, 1:-1]
-         + ug[1:-1, :-2])
-    ) / h1**2
+    (u[2:, :] - 2*u[1:-1, :] + u[:-2, :]) / h1**2
+    +
+    (ug[1:-1, 2:] - 2*ug[1:-1, 1:-1]
+     + ug[1:-1, :-2]) / h2**2)
 
     Lv = (
-        (vg[2:, 1:-1] - 2*vg[1:-1, 1:-1]
-         + vg[:-2, 1:-1])
-        +
-        (v[:, 2:] - 2*v[:, 1:-1] + v[:, :-2])
-    ) / h2**2
+    (vg[2:, 1:-1] - 2*vg[1:-1, 1:-1]
+     + vg[:-2, 1:-1]) / h1**2
+    +
+    (v[:, 2:] - 2*v[:, 1:-1] + v[:, :-2]) / h2**2)
 
     return Lu, Lv
 
@@ -117,7 +123,7 @@ def convection(u, v, ug, vg, h1, h2):
         (u[2:, :] - u[:-2, :]) / (2*h1)
         +
         v_approx *
-        (ug[1:-1, 2:] - ug[1:-1, :-2]) / (2*h1)
+        (ug[1:-1, 2:] - ug[1:-1, :-2]) / (2*h2)
     )
 
     # Average u at v locations
@@ -131,7 +137,7 @@ def convection(u, v, ug, vg, h1, h2):
     # Convection of v
     Cv = (
         u_approx *
-        (vg[2:, 1:-1] - vg[:-2, 1:-1]) / (2*h2)
+        (vg[2:, 1:-1] - vg[:-2, 1:-1]) / (2*h1)
         +
         v[:, 1:-1] *
         (v[:, 2:] - v[:, :-2]) / (2*h2)
@@ -173,6 +179,7 @@ def velocity_BC(u, v, H, U, problem, predictor=False):
         u[0, :] = 0.0
         u[-1, :] = 0.0
 
+
     elif problem == 'channel':
 
         # Parabolic inlet velocity
@@ -209,8 +216,8 @@ def ghost_values(u, v, U, problem):
 
     if problem == 'cavity':
 
-        # Moving top wall: u = U
-        ug[:, -1] = 2*U - u[:, -1]
+        # Moving lid: apply only away from the two corners
+        ug[1:-1, -1] = 2*U - u[1:-1, -1]
 
         # Stationary right wall: v = 0
         vg[-1, :] = -v[-1, :]
@@ -262,19 +269,12 @@ def prediction_step(u, v, p, h1, h2, H, U, rho, nu, dt, problem):
     return us, vs
 
 
-rho = 1.0
-nu = 0.01
-dt = 0.001
-U = 1.0
-
-u, v = velocity_BC(u, v, H, U, "cavity")
-
-ug, vg = ghost_values(u, v, U, "cavity")
 
 
 
-assert ug.shape == (Nx + 1, Ny + 2)
-assert vg.shape == (Nx + 2, Ny + 1)
+u, v = velocity_BC(u, v, H, U, "channel")
+
+ug, vg = ghost_values(u, v, U, "channel")
 
 
 
@@ -349,6 +349,7 @@ def projection_step(us, vs, p, h1, h2, H, U, rho, nu, dt,
     # Solve Poisson equation
     phi_vector = solve_poisson(rhs)
 
+
     # Convert solution back to a 2D array
     phi = phi_vector.reshape((N1, N2), order="F")
 
@@ -374,7 +375,7 @@ def projection_step(us, vs, p, h1, h2, H, U, rho, nu, dt,
     # Divergence after projection
     div_new = discrete_divergence(un, vn, h1, h2)
 
-    return un, vn, pn, div_star, div_new
+    return un, vn, pn, div_star, div_new, phi_vector, rhs
 
 def time_step(u, v, h1, h2, nu, C=0.5):
 
@@ -421,15 +422,277 @@ def complete_time_step(u, v, p, h1, h2, H, U, rho, nu,
         return spsolve(A, rhs)
 
     # 5. Projection step: correct velocities and pressure
-    un, vn, pn, div_star, div_new = projection_step(
-        us, vs, p, h1, h2, H, U, rho, nu, dt,
-        solve_poisson, problem
+    un, vn, pn, div_star, div_new, phi_vector, rhs = projection_step(
+    us, vs, p, h1, h2, H, U, rho, nu, dt,
+    solve_poisson, problem)
+
+    # Calculate Poisson residual
+    residual = A @ phi_vector - rhs
+
+    max_residual = np.max(np.abs(residual))
+
+    return (un, vn, pn, dt, div_star, div_new, max_residual)
+
+
+max_steps = 10000
+tolerance = 1e-6
+results = {}
+grid_sizes = [10, 20, 40]
+
+for N in grid_sizes:
+
+    Nx = int(N*L)
+    Ny = int(N*H)
+
+    h1 = L / Nx
+    h2 = H / Ny
+
+    p = np.zeros((Nx, Ny))
+    u = np.zeros((Nx + 1, Ny))
+    v = np.zeros((Nx, Ny + 1))
+
+
+    # Run simulation until steady state
+    for step in range(max_steps):
+
+        u_old = u.copy()
+        v_old = v.copy()
+
+        u, v, p, dt, div_star, div_new, residual = complete_time_step(
+            u, v, p, h1, h2, H, U, rho, nu, "channel"
+        )
+
+        change = max(
+            np.max(np.abs(u - u_old)),
+            np.max(np.abs(v - v_old))
+        )
+
+        if change < tolerance:
+            print(f"N={N}: converged at step {step}")
+            break
+    else:
+        print(f"N={N}: Maximum number of steps reached.")
+
+    # Interpolate velocities to cell centers
+    uc = 0.5 * (u[:-1, :] + u[1:, :])
+    vc = 0.5 * (v[:, :-1] + v[:, 1:])
+
+
+    # Centerline coordinates
+    x = (np.arange(Nx) + 0.5) * h1
+    y = (np.arange(Ny) + 0.5) * h2
+
+    
+    # Analytisk Poiseuille-lösning
+    u_exact = 4 * U_max * (y / H) * (1 - y / H)
+
+    # Jämför numerisk och analytisk lösning
+    x_positions = [L/4, L/2, 3*L/4]
+
+    errors = {}
+
+    for x_pos in x_positions:
+
+        i = np.argmin(np.abs(x - x_pos))
+
+        difference = uc[i, :] - u_exact
+
+        E_max = np.max(np.abs(difference))
+        E_L2 = np.sqrt(np.mean(difference**2))
+
+        errors[x_pos] = {
+            "E_max": E_max,
+            "E_L2": E_L2
+        }
+
+        print(f"N={N}, x={x_pos:.2f}:")
+        print(f"Maxfel = {E_max:.6e}")
+        print(f"L2-fel = {E_L2:.6e}")
+
+    # Flöde vid inlopp och utlopp
+    Q_in = np.sum(u[0, :]) * h2
+    Q_out = np.sum(u[-1, :]) * h2
+
+    # Skriv ut flöden
+    print(f"N={N}: Q_in = {Q_in:.6f}")
+    print(f"N={N}: Q_out = {Q_out:.6f}")
+    print(f"N={N}: Skillnad i flöde = {abs(Q_in-Q_out):.6e}")
+
+    # Centerline velocity profiles
+    u_center = uc[Nx//2, :]
+    v_center = vc[:, Ny//2]
+
+    # Maximum absolute discrete divergence
+    div = discrete_divergence(u, v, h1, h2)
+    max_div = np.max(np.abs(div))
+
+    print(f"N={N}: Maximum absolute divergence = {max_div:.6e}")
+
+    # Save results for comparison
+    results[N] = {
+    "x": x.copy(),
+    "y": y.copy(),
+    "u_center": u_center.copy(),
+    "v_center": v_center.copy(),
+    "uc": uc.copy(),
+    "vc": vc.copy(),
+    "u_exact": u_exact.copy(),
+    "errors": errors,
+    "max_div": max_div,
+    "Q_in": Q_in,
+    "Q_out": Q_out}
+
+    # Cell-center coordinates
+    x = (np.arange(Nx) + 0.5) * h1
+    y = (np.arange(Ny) + 0.5) * h2
+    X, Y = np.meshgrid(x, y, indexing='ij')
+
+    # Interpolate velocities to cell centers
+    uc = 0.5 * (u[:-1, :] + u[1:, :])
+    vc = 0.5 * (v[:, :-1] + v[:, 1:])
+
+    # Velocity magnitude
+    speed = np.sqrt(uc**2 + vc**2)
+
+    # Figure 1: Streamlines
+    plt.figure(figsize=(7, 6))
+
+    plt.streamplot(
+        X.T, Y.T,
+        uc.T, vc.T,
+        density=1.5
     )
 
-    return un, vn, pn, dt, div_star, div_new
+    plt.xlabel("x")
+    plt.ylabel("y")
+    plt.title(f"Streamlines, N = {N}")
+    plt.axis("equal")
+    plt.show()
+
+    # Figure 2: Velocity magnitude and arrows
+    plt.figure(figsize=(7, 6))
+
+    plt.contourf(
+        X.T, Y.T,
+        speed.T,
+        levels=30,
+        cmap="viridis"
+    )
+
+    plt.colorbar(label="Velocity magnitude")
+
+    plt.quiver(
+        X.T, Y.T,
+        uc.T, vc.T
+    )
+
+    plt.xlabel("x")
+    plt.ylabel("y")
+    plt.title(f"Velocity magnitude and velocity vectors, N = {N}")
+    plt.axis("equal")
+    plt.show()
 
 
-un, vn, pn, dt, div_star, div_new = complete_time_step(
-    u, v, p, h1, h2, H, U, rho, nu, "cavity"
+
+
+# Compare u(0.5,y)
+plt.figure()
+for N in grid_sizes:
+    plt.plot(results[N]["u_center"], results[N]["y"], label=f"N={N}")
+
+plt.xlabel("u(2,y)")
+plt.ylabel("y")
+plt.title("Horizontal velocity centerline")
+plt.legend()
+plt.grid()
+plt.show()
+
+# Compare v(x,0.5)
+plt.figure()
+for N in grid_sizes:
+    plt.plot(results[N]["x"], results[N]["v_center"], label=f"N={N}")
+
+plt.xlabel("x")
+plt.ylabel("v(x,0.5)")
+plt.title("Vertical velocity centerline")
+plt.legend()
+plt.grid()
+plt.show()
+
+
+#compare velocity profiles with analytical solution
+plt.figure(figsize=(8, 5))
+
+for N in grid_sizes:
+
+    x = results[N]["x"]
+    y = results[N]["y"]
+    uc = results[N]["uc"]
+
+    for x_pos in [L/4, L/2, 3*L/4]:
+
+        i = np.argmin(np.abs(x - x_pos))
+
+        plt.plot(
+            uc[i, :],
+            y,
+            label=f"N={N}, x={x_pos:.1f}"
+        )
+
+# Analytisk lösning
+plt.plot(
+    results[grid_sizes[-1]]["u_exact"],
+    results[grid_sizes[-1]]["y"],
+    "k--",
+    linewidth=2,
+    label="Analytisk lösning"
 )
 
+plt.xlabel("u")
+plt.ylabel("y")
+plt.title("Jämförelse med Poiseuille-lösningen")
+plt.legend()
+plt.grid()
+plt.show()
+
+#plot error for different grids
+plt.figure(figsize=(8, 5))
+
+for x_pos in [L/4, L/2, 3*L/4]:
+
+    errors_max = [
+        results[N]["errors"][x_pos]["E_max"]
+        for N in grid_sizes
+    ]
+
+    plt.loglog(
+        grid_sizes,
+        errors_max,
+        "o-",
+        label=f"x={x_pos:.1f}"
+    )
+
+plt.xlabel("N")
+plt.ylabel("Maxfel")
+plt.title("Konvergensstudie")
+plt.legend()
+plt.grid()
+plt.show()
+ 
+#sammanställning
+print("\nSAMMANFATTNING")
+
+for N in grid_sizes:
+
+    print(f"\nN = {N}")
+    print(f"Maximal divergens: {results[N]['max_div']:.6e}")
+    print(f"Inloppsflöde:      {results[N]['Q_in']:.6f}")
+    print(f"Utloppsflöde:      {results[N]['Q_out']:.6f}")
+
+    for x_pos in [L/4, L/2, 3*L/4]:
+
+        error = results[N]["errors"][x_pos]
+
+        print(f"x = {x_pos:.2f}")
+        print(f"Maxfel: {error['E_max']:.6e}")
+        print(f"L2-fel: {error['E_L2']:.6e}")
